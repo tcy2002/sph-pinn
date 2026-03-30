@@ -1,0 +1,24 @@
+experiment: wcsph
+
+data:
+  rollout_steps: 6
+  train_max_samples: 1200
+  val_max_samples: 256
+  test_max_samples: 256
+
+train:
+  epochs: 100
+  lr: 0.0008
+
+physics:
+  h: 0.04
+  viscosity_coeff: 0.01
+  particle_mass: 6.4e-5
+  rest_density: 1000.0
+  dim: 3
+
+loss:
+  w_vel: 1.0
+  w_viscosity: 0.9
+  w_incompressibility: 1.0
+  w_barrier: 0.8

@@ -1,0 +1,49 @@
+experiment: baseline_medium_physics
+
+paths:
+  data_root: data
+  output_root: output/pinn
+  pred_dataset: pinn_pred
+
+data:
+  datasets: [wcsph, wcsph1, wcsph2]
+  train_ratio: 0.8
+  val_ratio: 0.1
+  dt: 0.004
+  rollout_steps: 4
+  train_max_samples: -1
+  val_max_samples: 256
+  test_max_samples: 256
+
+model:
+  hidden_dim: 128
+  depth: 4
+  dropout: 0.0
+  neighbor_count: 64
+  per_neighbor_fc_layers: 2
+  post_conv_fc_layers: 2
+  mlp_layers: 2
+  conv_kernel_size: 5
+
+train:
+  seed: 42
+  device: auto
+  epochs: 100
+  batch_size: 1
+  lr: 0.001
+  weight_decay: 1.0e-6
+  grad_clip: 1.0
+  amp: true
+  save_every: 1
+
+loss:
+  w_vel: 1.0
+  w_viscosity: 1.0
+  w_incompressibility: 1.0
+  w_barrier: 1.0
+
+physics:
+  h: 0.04              # smoothing radius in normalised [0,1] space
+  viscosity_coeff: 0.01
+  rest_density: 1000.0
+  particle_mass: 1.0
