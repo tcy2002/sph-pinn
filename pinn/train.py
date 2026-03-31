@@ -16,6 +16,7 @@ from torch.utils.data.distributed import DistributedSampler
 
 from pinn.config import Config, load_merged_config
 from data.dataset import build_datasets, collate_single, compute_bounds_and_scales
+from pinn.hash_grid import DynamicHashGridDensity
 from pinn.losses import LossWeights, compute_loss, scheduled_weights
 from pinn.model import ParticleDynamicsNet
 from pinn.physics import integrate_semi_implicit, kernel_cubic_spline
@@ -245,35 +246,6 @@ def _normalize_positions(pos: torch.Tensor, min_bound: torch.Tensor, max_bound: 
     return torch.clamp((pos - min_b) / denom, 0.0, 1.0)
 
 
-def _estimate_density(
-    pos_norm: torch.Tensor,
-    neighbor_indices: torch.Tensor,
-    h: float,
-    particle_mass: float,
-) -> torch.Tensor:
-    n = int(pos_norm.shape[0])
-    k = int(neighbor_indices.shape[1]) if neighbor_indices.ndim == 2 else 0
-    if n == 0:
-        return torch.zeros((0,), dtype=pos_norm.dtype, device=pos_norm.device)
-
-    if k == 0:
-        self_w = kernel_cubic_spline(torch.zeros((n,), device=pos_norm.device, dtype=pos_norm.dtype), h)
-        return float(particle_mass) * self_w
-
-    i_idx = torch.arange(n, device=pos_norm.device, dtype=torch.long).unsqueeze(1).expand(n, k)
-    j_idx = neighbor_indices.to(device=pos_norm.device, dtype=torch.long)
-    valid = (j_idx >= 0) & (j_idx < n)
-    safe_j_idx = j_idx.clamp(min=0, max=max(0, n - 1))
-
-    delta = pos_norm[i_idx] - pos_norm[safe_j_idx]
-    r = torch.linalg.norm(delta, dim=-1)
-    w = kernel_cubic_spline(r, h)
-    w = torch.where(valid, w, torch.zeros_like(w))
-
-    self_w = kernel_cubic_spline(torch.zeros((n,), device=pos_norm.device, dtype=pos_norm.dtype), h)
-    return float(particle_mass) * (w.sum(dim=1) + self_w)
-
-
 def run_epoch(
     model: ParticleDynamicsNet,
     loader: DataLoader,
@@ -300,16 +272,12 @@ def run_epoch(
 
     n_batches = 0
     amp_enabled = bool(cfg.train.amp and device.type == "cuda")
-    neighbor_cache: dict[tuple[str, int], torch.Tensor] = {}
-
     h = float(getattr(cfg.physics, "h", 0.04))
     viscosity_coeff = float(getattr(cfg.physics, "viscosity_coeff", 0.01))
     rest_density = float(getattr(cfg.physics, "rest_density", 1000.0))
     particle_mass = float(getattr(cfg.physics, "particle_mass", 6.4e-5))
 
     for batch in loader:
-        dataset_name = str(batch["dataset"])
-        start_idx = int(batch["start_idx"])
         target_seq = batch["pos_seq"].to(device)
         dt = batch["dt"].to(device)
 
@@ -327,51 +295,39 @@ def run_epoch(
                 prev_pos = target_seq[0]
                 curr_pos = target_seq[1]
                 curr_vel = (curr_pos - prev_pos) / dt
+                curr_pos_norm = _normalize_positions(curr_pos, stats["min_bound"], stats["max_bound"])
+                density_grid = DynamicHashGridDensity(h=h, dim=int(curr_pos.shape[-1])).build(curr_pos_norm)
+                hash_grid_k = int(getattr(cfg.model, "neighbor_count", 64))
 
                 for k in range(target_seq.shape[0] - 2):
                     gt_curr_pos = target_seq[k + 1]
                     gt_next_pos = target_seq[k + 2]
                     gt_next_vel = (gt_next_pos - gt_curr_pos) / dt
 
-                    frame_idx = start_idx + 1 + k
-                    neighbor_indices = _load_neighbor_indices(
-                        data_root=data_root,
-                        dataset_name=dataset_name,
-                        frame_idx=frame_idx,
-                        device=device,
-                        cache=neighbor_cache,
-                    )
-                    # Fix 3: load the NEXT frame's neighbour table for density
-                    # estimation, since we are evaluating predicted t+1 positions.
-                    try:
-                        next_neighbor_indices = _load_neighbor_indices(
-                            data_root=data_root,
-                            dataset_name=dataset_name,
-                            frame_idx=frame_idx + 1,
-                            device=device,
-                            cache=neighbor_cache,
-                        )
-                    except FileNotFoundError:
-                        next_neighbor_indices = neighbor_indices  # graceful fallback
+                    neighbor_indices = density_grid.build_neighbor_indices(max_neighbors=hash_grid_k)
+                    # neighbor_indices = torch.empty(curr_pos.shape[0], hash_grid_k, dtype=torch.int, device=device).fill_(-1)
 
-                    delta_v = model(curr_pos, curr_vel, stats, neighbor_indices=neighbor_indices)
+                    delta_v = model(
+                        curr_pos, 
+                        curr_vel, 
+                        stats, 
+                        neighbor_indices=neighbor_indices
+                    )
                     acc = delta_v / (dt + 1e-12)
                     step = integrate_semi_implicit(curr_pos, curr_vel, acc, dt)
 
                     next_pos_norm = _normalize_positions(step.next_pos, stats["min_bound"], stats["max_bound"])
-                    # h is defined in normalised [0,1] space, so density estimation
-                    # must also use normalised positions.
-                    rho_next = _estimate_density(
-                        pos_norm=next_pos_norm,
-                        neighbor_indices=next_neighbor_indices,
-                        h=h,
-                        particle_mass=particle_mass,
-                    )
+                    # Dynamically update the hash grid using predicted delta-position
+                    # and estimate rho from the current fluid state (not GT neighbours).
+                    delta_pos_norm = next_pos_norm - curr_pos_norm
+                    density_grid.update_with_delta(delta_pos_norm)
+                    rho_next = density_grid.estimate_density(particle_mass=particle_mass)
+                    next_neighbor_indices = density_grid.build_neighbor_indices(max_neighbors=hash_grid_k)
 
                     terms = compute_loss(
                         vel_pred=step.next_vel,
                         vel_gt=gt_next_vel,
-                        pos_pred=next_pos_norm,
+                        pos_pred_norm=next_pos_norm,
                         rho=rho_next,
                         dt=float(dt.detach().item()),
                         stats={
@@ -396,6 +352,7 @@ def run_epoch(
 
                     curr_pos = step.next_pos
                     curr_vel = step.next_vel
+                    curr_pos_norm = next_pos_norm
 
                 denom = float(max(target_seq.shape[0] - 2, 1))
                 vel_loss = vel_loss_acc / denom

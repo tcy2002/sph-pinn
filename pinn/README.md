@@ -37,6 +37,11 @@ conda activate pinn
 python -m pinn.train --base-config pinn/configs/base.yaml --config pinn/configs/wcsph.yaml
 ```
 
+Multi-GPU: 
+```powershell
+torchrun --nproc_per_node=4 -m pinn.train --config pinn/configs/wcsph.yaml
+```
+
 Outputs:
 
 - checkpoints: `output/pinn/<experiment>/checkpoints`

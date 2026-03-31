@@ -74,7 +74,7 @@ class ParticleDynamicsNet(nn.Module):
         H = int(hidden_dim)
         K = int(neighbor_count)
         W = int(conv_kernel_size)
-        C = 32
+        C = 32  # conv_out_len is fixed at 32 for simplicity
 
         self.hidden_dim     = H
         self.neighbor_count = K
@@ -85,25 +85,32 @@ class ParticleDynamicsNet(nn.Module):
         post_layers = max(1, int(post_conv_fc_layers))
         head_layers = max(1, int(mlp_layers if mlp_layers > 0 else depth))
 
-        # ── 1. Shared particle encoder (7 → H) ───────────────────────────────
-        # Applied independently to every particle (centre and neighbours alike).
-        # Input is the raw 7-dim state: (pos_x, pos_y, pos_z, vx, vy, vz, phase)
-        layers: list[nn.Module] = []
-        in_dim = 7
-        for _ in range(enc_layers):
-            layers.append(MLPBlock(in_dim, H, dropout))
-            in_dim = H
-        self.particle_encoder = nn.Sequential(*layers)
-
-        # ── 2. Neighbor encoder (K*7 → H) ────────────────────────────────────
-        # Flattens K neighbors' 7-dim features to K*7, then projects to H to save VRAM.
+        # ── Neighbor encoder ((K+1)*7 → H) ───────────────────────────────
+        # Concatenates self 7-dim feature and K neighbors' 7-dim features,
+        # flattens to (K+1)*7, then projects to H.
         layers2: list[nn.Module] = []
-        in_dim2 = K * 7
-        for _ in range(post_layers):
+        in_dim2 = (K + 1) * 7
+        for _ in range(enc_layers):
             layers2.append(MLPBlock(in_dim2, H, dropout))
             in_dim2 = H
         self.neighbor_encoder = nn.Sequential(*layers2)
-        # ── 5. Output head (H → 3) ────────────────────────────────────────────
+
+        # ── Conv1d bottleneck (H → C=32) ───────────────────────────────────
+        # Treat each particle as a 1-length 1D signal with H channels.
+        self.conv_bottleneck = nn.Conv1d(
+            in_channels=H,
+            out_channels=C,
+            kernel_size=W,
+            padding=W // 2,
+        )
+
+        # ── Decoder (C → H) ────────────────────────────────────────────────
+        dec_layers: list[nn.Module] = [MLPBlock(C, H, dropout)]
+        for _ in range(max(post_layers - 1, 0)):
+            dec_layers.append(MLPBlock(H, H, dropout))
+        self.decoder = nn.Sequential(*dec_layers)
+
+        # ── Output head (H → 3) ────────────────────────────────────────────
         head: list[nn.Module] = []
         in_dim3 = H
         for _ in range(max(head_layers - 1, 0)):
@@ -139,7 +146,6 @@ class ParticleDynamicsNet(nn.Module):
         device = pos.device
         dtype  = pos.dtype
 
-        H = self.hidden_dim
         K_cfg = self.neighbor_count
 
         # ── Normalise inputs ─────────────────────────────────────────────────
@@ -156,11 +162,8 @@ class ParticleDynamicsNet(nn.Module):
         else:
             phase_n = phase.to(device=device, dtype=dtype).view(n, 1)
 
-        # ── Step 1: Shared particle encoder on SELF features ─────────────────
-        # Build a 7-dim state vector for every particle and pass it through the
-        # shared encoder → (N, H).
-        self_raw  = torch.cat([pos_n, vel_n, phase_n], dim=-1)  # (N, 7)
-        self_emb  = self.particle_encoder(self_raw)              # (N, H)
+        # Build self 7-dim state that will be concatenated with neighbor slots.
+        self_raw = torch.cat([pos_n, vel_n, phase_n], dim=-1)  # (N, 7)
 
         # ── Resolve neighbour indices ─────────────────────────────────────────
         if neighbor_indices is not None:
@@ -182,8 +185,8 @@ class ParticleDynamicsNet(nn.Module):
                 _, safe_nb = torch.topk(dist, k=k, dim=1, largest=False)
                 valid   = torch.ones((n, k), dtype=torch.bool, device=device)
 
-        # ── Step 2: Extract neighbour features and flatten → (N, K*7) ────────
-        # Compute relative-offset features (7-dim) for neighbors
+        # ── Extract neighbour features and flatten ────────────────────
+        # Compute relative-offset features (7-dim) for neighbors.
         pos_j = pos_n[safe_nb]       # (N, K, 3)
         vel_j = vel_n[safe_nb]       # (N, K, 3)
         pha_j = phase_n[safe_nb]     # (N, K, 1)
@@ -194,15 +197,32 @@ class ParticleDynamicsNet(nn.Module):
 
         # Zero-out padding/invalid neighbour slots.
         rel_raw = rel_raw * valid.unsqueeze(-1).to(dtype=dtype)   # (N, K, 7)
-        
-        # Flatten the K neighbors' 7D features to 1D (K*7 = 448 for K=64)
-        rel_flat = rel_raw.view(n, k * 7)                         # (N, K*7)
 
-        # ── Step 3: Neighbor encoder (N, K*7) → (N, H) ───────────────────────
-        nb_emb = self.neighbor_encoder(rel_flat)                  # (N, H)
+        # Keep a fixed K=neighbor_count slots so encoder input is always 455.
+        if k > K_cfg:
+            rel_raw = rel_raw[:, :K_cfg, :]
+        elif k < K_cfg:
+            pad_k = K_cfg - k
+            rel_raw = torch.cat(
+                [rel_raw, torch.zeros((n, pad_k, 7), dtype=dtype, device=device)],
+                dim=1,
+            )
 
-        # Combine center particle's self features with aggregated neighbor features
-        x = self_emb + nb_emb                                     # (N, H)
+        # self (1,7) + neighbors (64,7) => (65,7); flatten to 455.
+        self_tok = self_raw.unsqueeze(1)                           # (N, 1, 7)
+        joint = torch.cat([self_tok, rel_raw], dim=1)             # (N, 65, 7)
+        joint_flat = joint.reshape(n, (K_cfg + 1) * 7)            # (N, 455)
+
+        # ── Neighbor encoder (N, 455) → (N, H) ───────────────────────────────
+        nb_emb = self.neighbor_encoder(joint_flat)                # (N, H)
+
+        # ── Conv1d bottleneck: (N, H) → (N, 32) ─────────────────────────────
+        conv_in = nb_emb.unsqueeze(-1)                           # (N, H, 1)
+        conv_out = self.conv_bottleneck(conv_in)                # (N, 32, 1)
+        bottleneck = conv_out.squeeze(-1)                       # (N, 32)
+
+        # ── FC decoder: (N, 32) → (N, H) ────────────────────────────────────
+        x = self.decoder(bottleneck)                            # (N, H)
 
         # ── Step 5: Output head (N, H) → (N, 3) ──────────────────────────────
         delta_v = self.head(x)    # (N, 3)
@@ -210,16 +230,21 @@ class ParticleDynamicsNet(nn.Module):
 
 
 if __name__ == "__main__":
-    N = 10000
+    N = 64000
     K = 64
     pos   = torch.randn((N, 3))
     vel   = torch.randn((N, 3))
     phase = torch.randint(0, 2, (N, 1)).float()
     model = ParticleDynamicsNet()
+    neighbor_indices = torch.randint(-1, N, (N, K))  # Random neighbor indices for testing
     out = model(
         pos, vel,
         stats={"pos_mean": torch.zeros(3), "pos_std": torch.ones(3),
                "vel_mean": torch.zeros(3), "vel_std": torch.ones(3)},
         phase=phase,
+        neighbor_indices=neighbor_indices,
     )
     print(out.shape)   # Should be torch.Size([10000, 3])
+    loss = out.pow(2).mean()
+    loss.backward()
+    print("Forward and backward pass successful.")

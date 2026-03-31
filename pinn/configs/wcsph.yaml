@@ -1,13 +1,13 @@
 experiment: wcsph
 
 data:
-  rollout_steps: 6
+  rollout_steps: 4
   train_max_samples: 1200
   val_max_samples: 256
   test_max_samples: 256
 
 train:
-  epochs: 100
+  epochs: 60
   lr: 0.0008
 
 physics:

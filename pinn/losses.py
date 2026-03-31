@@ -123,9 +123,7 @@ def viscosity_loss(
     pair_term = torch.where(valid, pair_term, torch.zeros_like(pair_term))
 
     coeff = v * (d + 2.0) * dt
-    # Fix: abs() guarantees loss >= 0; without it the sum can be negative and
-    # the optimiser would push it toward -inf (unphysical energy injection).
-    return coeff * torch.abs(torch.sum(pair_term))
+    return coeff * torch.sum(pair_term)
 
 
 def incompressibility_loss(
@@ -147,8 +145,7 @@ def incompressibility_loss(
     _ = kernel_func
     rho0 = torch.as_tensor(rho_0, dtype=rho_t.dtype, device=rho_t.device)
     ratio = rho0 / (rho_t + 1e-12)
-    # Fix: use mean so the loss is independent of particle count N.
-    return torch.mean((ratio - 1.0) ** 2)
+    return torch.sum((ratio - 1.0) ** 2)
 
 
 def barrier_loss(
@@ -183,14 +180,13 @@ def barrier_loss(
     # are mapped to a very small distance to produce a large penalty.
     d_safe = torch.clamp(d_i, min=1e-12, max=h_t)
     term = -((h_t - d_safe) ** 2) * torch.log(d_safe / h_t)
-    # Fix: use mean so the loss is independent of particle count N.
-    return torch.mean(torch.where(active, term, torch.zeros_like(term)))
+    return torch.sum(torch.where(active, term, torch.zeros_like(term)))
 
 
 def compute_loss(
         vel_pred: torch.Tensor,
         vel_gt: torch.Tensor,
-        pos_pred: torch.Tensor,
+        pos_pred_norm: torch.Tensor,
         rho: torch.Tensor,
         dt: float,
         stats: dict[str, torch.Tensor]
@@ -216,21 +212,23 @@ def compute_loss(
 
     loss_viscosity = viscosity_loss(
         vel=vel_norm,
-        pos=pos_pred,   # normalised [0,1]^3 — same coordinate system as h
+        pos=pos_pred_norm,   # normalised [0,1]^3 — same coordinate system as h
         rho=rho,
         m=stats["particle_mass"],
         neighbor_indices=stats["neighbor_indices"],
         kernel_func_grad=kernel_cubic_spline_grad,
         h=stats["h"], v=stats["viscosity_coeff"], d=stats["dim"], dt=dt
     )
+
     loss_incompressibility = incompressibility_loss(
         rho_0=stats["rest_density"],
         rho_t=rho,
         kernel_func=kernel_cubic_spline
     )
+
     # barrier_loss uses normalised positions [0, 1]^3 with zero/one bounds.
     loss_barrier = barrier_loss(
-        pos=pos_pred,
+        pos=pos_pred_norm,
         min_bound=stats["min_bound"],
         max_bound=stats["max_bound"],
         h=stats["h"]
@@ -242,4 +240,11 @@ def compute_loss(
         "incompressibility": loss_incompressibility,
         "barrier": loss_barrier
     }
+
+    # return {
+    #     "velocity": loss_vel,
+    #     "viscosity": 0,
+    #     "incompressibility": 0,
+    #     "barrier": 0
+    # }
 
