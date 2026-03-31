@@ -123,120 +123,117 @@ def _compute_vel_stats(dataset, max_samples: int = 256) -> dict[str, torch.Tenso
     }
 
 
-def _compute_rest_density(
-    dataset,
-    stats: dict[str, torch.Tensor],
-    h: float,
-    particle_mass: float,
-    max_samples: int = 16,
-) -> float:
-    """Estimate the SPH rest density rho_0 from the first frame of training data.
+# def _compute_rest_density(
+#     dataset,
+#     stats: dict[str, torch.Tensor],
+#     h: float,
+#     particle_mass: float,
+#     max_samples: int = 16,
+# ) -> float:
+#     """Estimate the SPH rest density rho_0 from the first frame of training data.
 
-    Because positions are normalised to [0,1]^3 and h is also in that space,
-    the kernel-computed density is in *normalised kernel units* — not kg/m³.
-    Its value depends on h, particle_mass, and the actual particle spacing, so
-    it cannot be set correctly by hand in the config file.
+#     Because positions are normalised to [0,1]^3 and h is also in that space,
+#     the kernel-computed density is in *normalised kernel units* — not kg/m³.
+#     Its value depends on h, particle_mass, and the actual particle spacing, so
+#     it cannot be set correctly by hand in the config file.
 
-    Speed: uses scipy.cKDTree.query_pairs for O(N log N + N·K) neighbour search
-    (K = avg neighbours ≤ ~64) instead of the naive O(N²) all-pairs cdist.
-    Falls back to chunked torch.cdist if scipy is unavailable.
-    """
-    try:
-        from scipy.spatial import cKDTree  # type: ignore
-        _has_scipy = True
-    except ImportError:
-        _has_scipy = False
+#     Speed: uses scipy.cKDTree.query_pairs for O(N log N + N·K) neighbour search
+#     (K = avg neighbours ≤ ~64) instead of the naive O(N²) all-pairs cdist.
+#     Falls back to chunked torch.cdist if scipy is unavailable.
+#     """
+#     try:
+#         from scipy.spatial import cKDTree  # type: ignore
+#         _has_scipy = True
+#     except ImportError:
+#         _has_scipy = False
 
-    min_b = stats["min_bound"].float().numpy()
-    max_b = stats["max_bound"].float().numpy()
-    extent = np.maximum(max_b - min_b, 1e-6)
+#     min_b = stats["min_bound"].float().numpy()
+#     max_b = stats["max_bound"].float().numpy()
+#     extent = np.maximum(max_b - min_b, 1e-6)
 
-    sigma = 1.0 / (np.pi * h ** 3)  # 3-D cubic spline normalisation constant
+#     sigma = 1.0 / (np.pi * h ** 3)  # 3-D cubic spline normalisation constant
 
-    def _cubic_np(r: np.ndarray) -> np.ndarray:
-        """Numpy vectorised cubic spline kernel (r in normalised units)."""
-        q = r / h
-        w = np.zeros_like(q, dtype=np.float64)
-        m1 = q < 1.0
-        m2 = (q >= 1.0) & (q < 2.0)
-        w[m1] = sigma * (1.0 - 1.5 * q[m1] ** 2 + 0.75 * q[m1] ** 3)
-        w[m2] = sigma * 0.25 * (2.0 - q[m2]) ** 3
-        return w
+#     def _cubic_np(r: np.ndarray) -> np.ndarray:
+#         """Numpy vectorised cubic spline kernel (r in normalised units)."""
+#         q = r / h
+#         w = np.zeros_like(q, dtype=np.float64)
+#         m1 = q < 1.0
+#         m2 = (q >= 1.0) & (q < 2.0)
+#         w[m1] = sigma * (1.0 - 1.5 * q[m1] ** 2 + 0.75 * q[m1] ** 3)
+#         w[m2] = sigma * 0.25 * (2.0 - q[m2]) ** 3
+#         return w
 
-    w_self = float(sigma)  # W(r=0, h) = sigma (self-contribution)
+#     w_self = float(sigma)  # W(r=0, h) = sigma (self-contribution)
 
-    count = min(len(dataset), max_samples)
-    if count == 0:
-        return 1000.0  # safe fallback
+#     count = min(len(dataset), max_samples)
+#     if count == 0:
+#         return 1000.0  # safe fallback
 
-    rho_means: list[float] = []
-    for i in range(count):
-        item = dataset[i]
-        pos = item["pos_seq"][0].float()            # first frame, (N, D)
-        pos_norm_np = np.clip(
-            (pos.numpy() - min_b) / extent, 0.0, 1.0
-        ).astype(np.float64)
-        n = len(pos_norm_np)
+#     rho_means: list[float] = []
+#     for i in range(count):
+#         item = dataset[i]
+#         pos = item["pos_seq"][0].float()            # first frame, (N, D)
+#         pos_norm_np = np.clip(
+#             (pos.numpy() - min_b) / extent, 0.0, 1.0
+#         ).astype(np.float64)
+#         n = len(pos_norm_np)
 
-        if _has_scipy:
-            # ── Fast path: spatial hash via cKDTree ──────────────────────────
-            # query_pairs returns all unordered pairs (i,j) with dist < 2h.
-            # Cubic spline support radius is 2h, so this captures all non-zero W.
-            tree = cKDTree(pos_norm_np)
-            pairs = tree.query_pairs(r=2.0 * h, output_type="ndarray")  # (M, 2)
+#         if _has_scipy:
+#             # ── Fast path: spatial hash via cKDTree ──────────────────────────
+#             # query_pairs returns all unordered pairs (i,j) with dist < 2h.
+#             # Cubic spline support radius is 2h, so this captures all non-zero W.
+#             tree = cKDTree(pos_norm_np)
+#             pairs = tree.query_pairs(r=2.0 * h, output_type="ndarray")  # (M, 2)
 
-            rho = np.full(n, w_self, dtype=np.float64)  # initialise with self-W
-            if len(pairs) > 0:
-                ii, jj = pairs[:, 0], pairs[:, 1]
-                dr = pos_norm_np[ii] - pos_norm_np[jj]
-                r_vals = np.linalg.norm(dr, axis=1)
-                w_vals = _cubic_np(r_vals)
-                np.add.at(rho, ii, w_vals)   # pair is symmetric
-                np.add.at(rho, jj, w_vals)
-            rho *= float(particle_mass)
+#             rho = np.full(n, w_self, dtype=np.float64)  # initialise with self-W
+#             if len(pairs) > 0:
+#                 ii, jj = pairs[:, 0], pairs[:, 1]
+#                 dr = pos_norm_np[ii] - pos_norm_np[jj]
+#                 r_vals = np.linalg.norm(dr, axis=1)
+#                 w_vals = _cubic_np(r_vals)
+#                 np.add.at(rho, ii, w_vals)   # pair is symmetric
+#                 np.add.at(rho, jj, w_vals)
+#             rho *= float(particle_mass)
 
-        else:
-            # ── Fallback: chunked torch.cdist (avoids peak-memory O(N²)) ────
-            CHUNK = 512
-            pos_t = torch.from_numpy(pos_norm_np).float()
-            rho_t = torch.zeros(n, dtype=torch.float32)
-            for start in range(0, n, CHUNK):
-                end = min(start + CHUNK, n)
-                d_chunk = torch.cdist(pos_t[start:end], pos_t)  # (chunk, N)
-                rho_t[start:end] = float(particle_mass) * kernel_cubic_spline(d_chunk, h).sum(dim=1)
-            rho = rho_t.numpy()
+#         else:
+#             # ── Fallback: chunked torch.cdist (avoids peak-memory O(N²)) ────
+#             CHUNK = 512
+#             pos_t = torch.from_numpy(pos_norm_np).float()
+#             rho_t = torch.zeros(n, dtype=torch.float32)
+#             for start in range(0, n, CHUNK):
+#                 end = min(start + CHUNK, n)
+#                 d_chunk = torch.cdist(pos_t[start:end], pos_t)  # (chunk, N)
+#                 rho_t[start:end] = float(particle_mass) * kernel_cubic_spline(d_chunk, h).sum(dim=1)
+#             rho = rho_t.numpy()
 
-        rho_means.append(float(rho.mean()))
+#         rho_means.append(float(rho.mean()))
 
-    return float(sum(rho_means) / len(rho_means))
-
-
+#     return float(sum(rho_means) / len(rho_means))
 
 
+# def _neighbor_npy_path(data_root: Path, dataset_name: str, frame_idx: int) -> Path:
+#     return data_root / dataset_name / f"particles_{frame_idx:05d}_neighbors.npy"
 
-def _neighbor_npy_path(data_root: Path, dataset_name: str, frame_idx: int) -> Path:
-    return data_root / dataset_name / f"particles_{frame_idx:05d}_neighbors.npy"
 
+# def _load_neighbor_indices(
+#     data_root: Path,
+#     dataset_name: str,
+#     frame_idx: int,
+#     device: torch.device,
+#     cache: dict[tuple[str, int], torch.Tensor],
+# ) -> torch.Tensor:
+#     key = (dataset_name, int(frame_idx))
+#     cached = cache.get(key)
+#     if cached is not None:
+#         return cached
 
-def _load_neighbor_indices(
-    data_root: Path,
-    dataset_name: str,
-    frame_idx: int,
-    device: torch.device,
-    cache: dict[tuple[str, int], torch.Tensor],
-) -> torch.Tensor:
-    key = (dataset_name, int(frame_idx))
-    cached = cache.get(key)
-    if cached is not None:
-        return cached
+#     npy_path = _neighbor_npy_path(data_root, dataset_name, int(frame_idx))
+#     if not npy_path.exists():
+#         raise FileNotFoundError(f"Neighbor table not found: {npy_path}")
 
-    npy_path = _neighbor_npy_path(data_root, dataset_name, int(frame_idx))
-    if not npy_path.exists():
-        raise FileNotFoundError(f"Neighbor table not found: {npy_path}")
-
-    arr = torch.from_numpy(np.load(npy_path)).to(dtype=torch.long, device=device)
-    cache[key] = arr
-    return arr
+#     arr = torch.from_numpy(np.load(npy_path)).to(dtype=torch.long, device=device)
+#     cache[key] = arr
+#     return arr
 
 
 def _normalize_positions(pos: torch.Tensor, min_bound: torch.Tensor, max_bound: torch.Tensor) -> torch.Tensor:
@@ -275,7 +272,7 @@ def run_epoch(
     h = float(getattr(cfg.physics, "h", 0.04))
     viscosity_coeff = float(getattr(cfg.physics, "viscosity_coeff", 0.01))
     rest_density = float(getattr(cfg.physics, "rest_density", 1000.0))
-    particle_mass = float(getattr(cfg.physics, "particle_mass", 6.4e-5))
+    particle_mass = float(getattr(cfg.physics, "particle_mass", 1e-3))
 
     for batch in loader:
         target_seq = batch["pos_seq"].to(device)
